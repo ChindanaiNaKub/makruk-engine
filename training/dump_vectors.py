@@ -15,7 +15,7 @@ import json
 import torch
 
 from .makruk.dataset import load_rows  # noqa: F401  (keeps import path consistent)
-from .makruk.features import encode_row
+from .makruk.features import encode_row, N_FEATURES
 from .makruk.model import TinyMakrukNet
 from .eval_gate import load_artifact
 
@@ -42,7 +42,7 @@ def main():
     a = ap.parse_args()
 
     sd = load_artifact(a.manifest)
-    net = TinyMakrukNet()
+    net = TinyMakrukNet(l1=sd["ft.weight"].shape[1])
     net.qat = False
     net.load_state_dict(sd)
     net.eval()
@@ -67,10 +67,10 @@ def main():
     with open(a.out, "w") as out:
         for r in rows:
             idxs, ch, _ev, _wdl, _game = encode_row(r)
+            padded = idxs + [N_FEATURES] * (32 - len(idxs))
             with torch.no_grad():
                 log = net(
-                    torch.tensor(idxs, dtype=torch.long),
-                    torch.tensor([0], dtype=torch.long),
+                    torch.tensor([padded], dtype=torch.long),
                     torch.tensor([ch], dtype=torch.float32),
                 )[0]
             rec = {

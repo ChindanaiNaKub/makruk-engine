@@ -16,9 +16,10 @@ import json
 import numpy as np
 import torch
 
-from .makruk.dataset import load_rows, iter_batches
+from .makruk.dataset import load_data, iter_batches
 from .makruk.model import TinyMakrukNet
 from .makruk.features import N_CHANNELS
+from .train import pick_device
 
 
 def load_artifact(manifest_path: str):
@@ -50,7 +51,7 @@ def run_forward(model, data, device, limit=None):
     sub = {**data, "n": n}
     with torch.no_grad():
         for b in iter_batches(sub, 4096, False, device):
-            logits_all.append(model(b["indices"], b["offsets"], b["channels"]).cpu())
+            logits_all.append(model(b["indices"], b["channels"]).cpu())
     return torch.cat(logits_all), data["wdl"][:n]
 
 
@@ -59,15 +60,18 @@ def main():
     ap.add_argument("--ckpt", required=True)
     ap.add_argument("--data", required=True)
     ap.add_argument("--manifest", required=True)
+    ap.add_argument("--device", default="auto")
     a = ap.parse_args()
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = pick_device(a.device)
 
-    test = load_rows(a.data, {1})
+    test = load_data(a.data, {1})
     print(f"test rows: {test['n']}")
 
-    float_net = TinyMakrukNet().to(device)
+    sd = torch.load(a.ckpt, map_location="cpu", weights_only=True)
+    l1 = sd["ft.weight"].shape[1]
+    float_net = TinyMakrukNet(l1=l1).to(device)
     float_net.qat = False
-    float_net.load_state_dict(torch.load(a.ckpt, map_location=device))
+    float_net.load_state_dict(sd)
     float_net.eval()
     fl, wdl = run_forward(float_net, test, device)
     pred = fl.argmax(1)
@@ -78,7 +82,7 @@ def main():
     print(f"[float] WDL acc: {acc:.3f}   counting-slice acc: {cacc:.3f}  (n_counting={counting.sum().item()})")
 
     sd8 = load_artifact(a.manifest)
-    int8_net = TinyMakrukNet().to(device)
+    int8_net = TinyMakrukNet(l1=l1).to(device)
     int8_net.qat = False
     int8_net.load_state_dict(sd8)
     int8_net.eval()

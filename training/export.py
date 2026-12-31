@@ -32,8 +32,11 @@ TENSORS = [
 
 
 def export(ckpt_path: str, out_dir: str, version: str = "v1"):
-    sd = torch.load(ckpt_path, map_location="cpu")
-    model = TinyMakrukNet()
+    sd = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+    l1 = sd["ft.weight"].shape[1]
+    l2 = sd["fc1.weight"].shape[0]
+    l3 = sd["fc2.weight"].shape[0]
+    model = TinyMakrukNet(l1=l1, l2=l2, l3=l3)
     model.qat = False
     model.load_state_dict(sd)
     model.eval()
@@ -75,7 +78,6 @@ def export(ckpt_path: str, out_dir: str, version: str = "v1"):
     with open(bin_path, "wb") as f:
         f.write(bytes(blob))
 
-    l1 = sd["ft.weight"].shape[1]
     manifest = {
         "name": shard,
         "version": version,
@@ -83,6 +85,8 @@ def export(ckpt_path: str, out_dir: str, version: str = "v1"):
         "architecture": {
             "features": 768,
             "l1": l1,
+            "l2": l2,
+            "l3": l3,
             "channels": N_CHANNELS,
             "head": "wdl3",
             "perspective": "stm-canonical-rankflip",

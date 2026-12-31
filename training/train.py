@@ -25,8 +25,19 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .makruk.dataset import load_rows, iter_batches
+from .makruk.dataset import load_data, take_rows, iter_batches
 from .makruk.model import TinyMakrukNet, param_count
+
+
+def pick_device(pref: str) -> str:
+    if pref != "auto":
+        return pref
+    if torch.cuda.is_available():
+        return "cuda"
+    mps = getattr(torch.backends, "mps", None)
+    if mps is not None and mps.is_available():
+        return "mps"
+    return "cpu"
 
 
 # channels[8] is `pieces_honor or board_honor` (features.encode_counting) — the
@@ -49,7 +60,7 @@ def evaluate(model, data, bs, device, lam=0.5):
     cnt_correct = cnt_n = 0.0
     with torch.no_grad():
         for b in iter_batches(data, bs, False, device):
-            logits = model(b["indices"], b["offsets"], b["channels"])
+            logits = model(b["indices"], b["channels"])
             tot_wdl += F.cross_entropy(logits, b["wdl"], reduction="sum").item()
             msk = b["eval_mask"]
             tot_ev += ((model.value_logit(logits) - b["eval"]) ** 2 * msk).sum().item()
@@ -75,7 +86,7 @@ def evaluate(model, data, bs, device, lam=0.5):
 
 
 def batch_loss(model, b, lam=0.5, preserve=None, preserve_w=0.0):
-    logits = model(b["indices"], b["offsets"], b["channels"])
+    logits = model(b["indices"], b["channels"])
     w = b["w"]
     wdl_ce = (F.cross_entropy(logits, b["wdl"], reduction="none") * w).sum() / w.sum().clamp_min(1e-9)
     ev_mask = b["eval_mask"] * w
@@ -83,7 +94,7 @@ def batch_loss(model, b, lam=0.5, preserve=None, preserve_w=0.0):
     loss = (1 - lam) * wdl_ce + lam * ev
     if preserve is not None and preserve_w > 0:
         with torch.no_grad():
-            frozen = preserve(b["indices"], b["offsets"], b["channels"])
+            frozen = preserve(b["indices"], b["channels"])
         loss = loss + preserve_w * F.mse_loss(logits, frozen)
     return loss, b["wdl"].numel()
 
@@ -108,6 +119,7 @@ def main():
     ap.add_argument("--preserve-w", type=float, default=0.25)
     ap.add_argument("--replay", default=None, help="bootstrap corpus for anti-forgetting replay")
     ap.add_argument("--replay-n", type=int, default=20_000)
+    ap.add_argument("--device", default="auto", help="auto | cuda | mps | cpu")
     a = ap.parse_args()
 
     continuing = a.resume is not None
@@ -115,51 +127,27 @@ def main():
     lr = a.lr if a.lr is not None else (2e-5 if continuing else 1e-3)
 
     os.makedirs(a.out, exist_ok=True)
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = pick_device(a.device)
     print(f"device: {device}  epochs={epochs} lr={lr} resume={continuing}")
 
     print("loading rows (whole-game split: crc32(game)%10; 0=val,1=test)")
-    train = load_rows(a.data, {2, 3, 4, 5, 6, 7, 8, 9})
-    val = load_rows(a.data, {0})
-    test = load_rows(a.data, {1})
+    train = load_data(a.data, {2, 3, 4, 5, 6, 7, 8, 9})
+    val = load_data(a.data, {0})
+    test = load_data(a.data, {1})
     print(f"train {train['n']} / val {val['n']} / test {test['n']} rows")
 
     replay = None
     if a.replay:
-        replay = load_rows(a.replay, {2, 3, 4, 5, 6, 7, 8, 9})
+        replay = load_data(a.replay, {2, 3, 4, 5, 6, 7, 8, 9})
         if 0 < a.replay_n < replay["n"]:
             keep = torch.randperm(replay["n"])[: a.replay_n]
-            # rebuild a subsampled view (offsets are per-row start indices)
-            rows_idx, rows_off, rows_ch, rows_ev, rows_m, rows_y, rows_w = [], [], [], [], [], [], []
-            off = 0
-            for r in keep.tolist():
-                s = int(replay["offsets"][r])
-                e = int(replay["offsets"][r + 1]) if r + 1 < replay["n"] else len(replay["indices"])
-                ids = replay["indices"][s:e]
-                rows_idx.append(ids)
-                rows_off.append(off)
-                off += len(ids)
-                rows_ch.append(replay["channels"][r])
-                rows_ev.append(replay["eval"][r])
-                rows_m.append(replay["eval_mask"][r])
-                rows_y.append(replay["wdl"][r])
-                rows_w.append(replay["w"][r])
-            replay = {
-                "indices": torch.cat(rows_idx),
-                "offsets": torch.tensor(rows_off, dtype=torch.long),
-                "channels": torch.stack(rows_ch),
-                "eval": torch.stack(rows_ev),
-                "eval_mask": torch.stack(rows_m),
-                "wdl": torch.stack(rows_y),
-                "w": torch.stack(rows_w),
-                "n": len(rows_y),
-            }
+            replay = take_rows(replay, keep)
         print(f"replay: {replay['n']} rows")
 
     preserve = None
     if a.preserve:
         preserve = TinyMakrukNet(l1=a.l1, qat=False).to(device)
-        preserve.load_state_dict(torch.load(a.preserve, map_location=device))
+        preserve.load_state_dict(torch.load(a.preserve, map_location=device, weights_only=True))
         preserve.eval()
 
     def cycled(gen_fn):
@@ -170,7 +158,7 @@ def main():
         os.makedirs(out_dir, exist_ok=True)
         model = TinyMakrukNet(l1=a.l1, qat=a.qat).to(device)
         if a.resume:
-            model.load_state_dict(torch.load(a.resume, map_location=device))
+            model.load_state_dict(torch.load(a.resume, map_location=device, weights_only=True))
         print(f"params: {param_count(model)} (~{param_count(model)/1024:.0f} KB int8)")
         opt = torch.optim.AdamW(model.parameters(), lr=lr)
         sched = (
@@ -199,14 +187,14 @@ def main():
             marker = ""
             if vloss < best:
                 best = vloss
-                torch.save(model.state_dict(), os.path.join(out_dir, "last.pt"))
+                torch.save({k: v.detach().cpu() for k, v in model.state_dict().items()}, os.path.join(out_dir, "last.pt"))
                 marker = "  <- saved"
             print(
                 f"epoch {ep:2d}: train {tot/max(n,1):.4f}  val {vloss:.4f}  acc {vacc:.3f}"
                 f"  evalR2 {vr2:.3f}  cntAcc {vcnt:.3f}  ({time.time()-t0:.1f}s){marker}"
             )
 
-        model.load_state_dict(torch.load(os.path.join(out_dir, "last.pt"), map_location=device))
+        model.load_state_dict(torch.load(os.path.join(out_dir, "last.pt"), map_location=device, weights_only=True))
         tloss, tacc, tr2, tcnt = evaluate(model, test, a.bs, device, lam)
         print(f"TEST: loss {tloss:.4f}  acc {tacc:.3f}  evalR2 {tr2:.3f}  cntAcc {tcnt:.3f}")
         return {"lam": lam, "out": out_dir, "acc": tacc, "r2": tr2, "cnt": tcnt}

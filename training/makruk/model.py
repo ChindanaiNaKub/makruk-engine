@@ -1,8 +1,10 @@
 """Tiny makruk NNUE (strength-spec v1 §1): 768 -> L1(256) clipped ReLU,
 concat counting side-channels -> 32 -> 32 -> WDL3.
 
-The feature layer is an EmbeddingBag at train time; at export it becomes the
-accumulator table the engine updates incrementally through do_move/undo_move.
+The feature layer is a padded gather-sum at train time (max 32 pieces, pad id =
+N_FEATURES maps to a zero row); it works on CPU, CUDA and Apple MPS, unlike
+EmbeddingBag which has no MPS kernel. At export the table becomes the
+accumulator the engine updates incrementally through do_move/undo_move.
 Quantization of every weight tensor is per-output-channel int8 (see quantize.py):
 for the embedding table (768, l1) the channels are the l1 outputs (dim=1).
 """
@@ -23,13 +25,17 @@ class TinyMakrukNet(nn.Module):
         self.fc1 = nn.Linear(l1 + N_CHANNELS, l2)
         self.fc2 = nn.Linear(l2, l3)
         self.out = nn.Linear(l3, 3)
+        # row N_FEATURES is the padding row for gather-sum; not exported
+        self.register_buffer("pad_row", torch.zeros(1, l1), persistent=False)
 
     def _q(self, w: torch.Tensor, dim: int) -> torch.Tensor:
         return fake_quant(w, dim) if self.qat else w
 
-    def forward(self, indices, offsets, channels):
+    def forward(self, indices, channels):
+        # indices: [B, <=32] long, padded with N_FEATURES
         table = self._q(self.ft.weight, dim=1)
-        a = nn.functional.embedding_bag(indices, table, offsets, mode="sum")
+        table = torch.cat([table, self.pad_row], dim=0)
+        a = table[indices].sum(dim=1)
         a = torch.clamp(a + self.ft_bias, 0.0, 1.0)  # clipped ReLU accumulator
         x = torch.cat([a, channels], dim=1)
         x = torch.relu(self._q(self.fc1.weight, 0) @ x.T).T + self.fc1.bias
