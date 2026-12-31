@@ -37,32 +37,6 @@ const fn build_center_bonus() -> [i32; 64] {
 const PAWN_ADVANCE_WHITE: [i32; 8] = [0, 0, 0, 5, 15, 30, 0, 0];
 const PAWN_ADVANCE_BLACK: [i32; 8] = [0, 0, 30, 15, 5, 0, 0, 0];
 
-const KING_SAFETY: [i32; 64] = build_king_safety();
-
-const fn build_king_safety() -> [i32; 64] {
-    let t: [[i32; 8]; 8] = [
-        [20, 20, 10, 0, 0, 10, 20, 20],
-        [20, 15, 5, 0, 0, 5, 15, 20],
-        [0, 0, 0, 0, 0, 0, 0, 0],
-        [0, 0, 0, 0, 0, 0, 0, 0],
-        [0, 0, 0, 0, 0, 0, 0, 0],
-        [0, 0, 0, 0, 0, 0, 0, 0],
-        [20, 15, 5, 0, 0, 5, 15, 20],
-        [20, 20, 10, 0, 0, 10, 20, 20],
-    ];
-    let mut out = [0i32; 64];
-    let mut r = 0;
-    while r < 8 {
-        let mut c = 0;
-        while c < 8 {
-            out[r * 8 + c] = t[r][c];
-            c += 1;
-        }
-        r += 1;
-    }
-    out
-}
-
 #[inline]
 fn kind_value(kind: Kind) -> i32 {
     match kind {
@@ -97,7 +71,7 @@ pub fn evaluate_board(board: &Board, color: Color) -> i32 {
                 };
             }
             Kind::K => {
-                positional = KING_SAFETY[idx];
+                positional = 0;
             }
             Kind::N => {
                 positional += center / 2;
