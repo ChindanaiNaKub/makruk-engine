@@ -4,9 +4,20 @@
 use crate::board::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RulesProfile {
+    LegacyPlayok,
+    Federation2569,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CountingType {
     BoardHonor,  // Sak Kradan: no unpromoted bia, material imbalance, manual start
     PiecesHonor, // Sak Mak: one side reduced to a bare khun, automatic
+}
+
+pub enum CountingStep {
+    Continue(Option<CountingState>),
+    Draw,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -178,6 +189,139 @@ pub fn next_counting_state(
     }
 
     Some(fresh)
+}
+
+fn federation_weaker_color(board: &Board, turn: Color) -> Color {
+    let white_mat = material_score(board, Color::White);
+    let black_mat = material_score(board, Color::Black);
+    if white_mat < black_mat {
+        Color::White
+    } else if black_mat < white_mat {
+        Color::Black
+    } else {
+        turn
+    }
+}
+
+/// Fresh counting state for federation-2569. Board honor is automatic even at
+/// equal material; its count is stored in plies with limit 128.
+pub fn fresh_federation_counting_state(board: &Board, turn: Color) -> Option<CountingState> {
+    if has_unpromoted_pawns(board) {
+        return None;
+    }
+    let white_nk = count_non_kings(board, Color::White);
+    let black_nk = count_non_kings(board, Color::Black);
+    if white_nk == 0 && black_nk == 0 {
+        return None;
+    }
+    if white_nk == 0 || black_nk == 0 {
+        let counting_color = if white_nk == 0 { Color::White } else { Color::Black };
+        let stronger = counting_color.other();
+        let current = count_pieces(board);
+        return Some(CountingState {
+            active: true,
+            kind: CountingType::PiecesHonor,
+            counting_color,
+            stronger_color: stronger,
+            current_count: current,
+            start_count: current,
+            limit: piece_honor_limit(board, stronger),
+            final_attack_pending: false,
+        });
+    }
+    let weaker = federation_weaker_color(board, turn);
+    Some(CountingState {
+        active: true,
+        kind: CountingType::BoardHonor,
+        counting_color: weaker,
+        stronger_color: weaker.other(),
+        current_count: 0,
+        start_count: 0,
+        limit: 128,
+        final_attack_pending: false,
+    })
+}
+
+/// Federation-2569 transition after a move, once mate/stalemate/bare kings are excluded.
+pub fn next_federation_counting_state(
+    previous: Option<&CountingState>,
+    board: &Board,
+    mover: Color,
+) -> CountingStep {
+    if has_unpromoted_pawns(board) {
+        return CountingStep::Continue(None);
+    }
+    let white_nk = count_non_kings(board, Color::White);
+    let black_nk = count_non_kings(board, Color::Black);
+    if white_nk == 0 && black_nk == 0 {
+        return CountingStep::Continue(None);
+    }
+
+    if white_nk == 0 || black_nk == 0 {
+        let bare = if white_nk == 0 { Color::White } else { Color::Black };
+        let stronger = bare.other();
+        let n = count_pieces(board);
+        let limit = piece_honor_limit(board, stronger);
+
+        if let Some(prev) = previous {
+            if prev.kind == CountingType::PiecesHonor
+                && prev.counting_color == bare
+                && prev.stronger_color == stronger
+            {
+                let mut c = *prev;
+                if mover == c.counting_color {
+                    c.current_count += 1;
+                    if c.current_count > c.limit {
+                        return CountingStep::Draw;
+                    }
+                    if c.current_count == c.limit {
+                        c.final_attack_pending = true;
+                    }
+                } else if c.final_attack_pending && mover == c.stronger_color {
+                    return CountingStep::Draw;
+                }
+                return CountingStep::Continue(Some(c));
+            }
+            if prev.kind == CountingType::BoardHonor && prev.current_count + 1 >= 127 {
+                return CountingStep::Draw;
+            }
+        }
+
+        if n + 1 > limit {
+            return CountingStep::Draw;
+        }
+        let current = if mover == bare { n + 1 } else { n };
+        return CountingStep::Continue(Some(CountingState {
+            active: true,
+            kind: CountingType::PiecesHonor,
+            counting_color: bare,
+            stronger_color: stronger,
+            current_count: current,
+            start_count: current,
+            limit,
+            final_attack_pending: current >= limit,
+        }));
+    }
+
+    let weaker = federation_weaker_color(board, mover.other());
+    let previous_count = match previous {
+        Some(prev) if prev.kind == CountingType::BoardHonor => prev.current_count,
+        _ => 0,
+    };
+    let count = previous_count + 1;
+    if count >= 128 {
+        return CountingStep::Draw;
+    }
+    CountingStep::Continue(Some(CountingState {
+        active: true,
+        kind: CountingType::BoardHonor,
+        counting_color: weaker,
+        stronger_color: weaker.other(),
+        current_count: count,
+        start_count: 0,
+        limit: 128,
+        final_attack_pending: false,
+    }))
 }
 
 /// Compact serialization for passing counting state over the wire:

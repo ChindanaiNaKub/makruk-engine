@@ -89,6 +89,7 @@ impl UciEngine {
             ),
             Outcome::Stalemate => "stalemate".to_string(),
             Outcome::CountingDraw => "draw counting_rule".to_string(),
+            Outcome::RepetitionDraw => "draw repetition".to_string(),
             Outcome::InsufficientMaterial => "draw insufficient_material".to_string(),
         };
         let counting = self

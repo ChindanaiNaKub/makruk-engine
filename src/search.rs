@@ -236,7 +236,7 @@ impl Searcher {
 
         match game.outcome {
             Outcome::Checkmate { .. } => return -(MATE - ply as i32),
-            Outcome::Stalemate | Outcome::CountingDraw | Outcome::InsufficientMaterial => return 0,
+            Outcome::Stalemate | Outcome::CountingDraw | Outcome::RepetitionDraw | Outcome::InsufficientMaterial => return 0,
             Outcome::Ongoing => {}
         }
 
@@ -382,7 +382,7 @@ impl Searcher {
 
         match game.outcome {
             Outcome::Checkmate { .. } => return -(MATE - ply as i32),
-            Outcome::Stalemate | Outcome::CountingDraw | Outcome::InsufficientMaterial => return 0,
+            Outcome::Stalemate | Outcome::CountingDraw | Outcome::RepetitionDraw | Outcome::InsufficientMaterial => return 0,
             Outcome::Ongoing => {}
         }
 

@@ -2,7 +2,7 @@
 //! shared/engine.ts makeMove, zobrist keys, perft.
 
 use crate::board::*;
-use crate::counting::{self, CountingState, CountingType};
+use crate::counting::{self, CountingState, CountingStep, CountingType, RulesProfile};
 use crate::movegen;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -11,6 +11,7 @@ pub enum Outcome {
     Checkmate { winner: Color },
     Stalemate,
     CountingDraw,
+    RepetitionDraw,
     InsufficientMaterial,
 }
 
@@ -30,8 +31,10 @@ pub struct Game {
     /// Adjudication does not use this (markrukthai has no repetition rule);
     /// the search reads it to avoid aimless shuffling loops.
     pub position_history: Vec<u64>,
-    /// When true, a freshly detected Sak Kradan begins counting immediately.
-    /// Search default: true (weaker side always counts in rational play).
+    /// Placement+side keys for federation-2569 threefold adjudication.
+    pub repetition_history: Vec<u64>,
+    pub rules_profile: RulesProfile,
+    /// Legacy PlayOK only: when true, a freshly detected Sak Kradan begins counting immediately.
     pub board_honor_auto_start: bool,
     /// Incrementally-maintained NNUE feature sums (redraw ticket 08). `None`
     /// whenever the net is not armed, so the classical eval pays nothing for
@@ -60,21 +63,40 @@ impl Game {
 
     pub fn from_fen(fen: &str) -> Result<Game, String> {
         let (board, turn) = Board::parse_position(fen)?;
-        Ok(Game::from_parts(board, turn, true))
+        Ok(Game::from_parts_with_profile(board, turn, RulesProfile::Federation2569))
     }
 
+    /// Legacy PlayOK constructor kept for existing callers and tests.
     pub fn from_parts(board: Board, turn: Color, board_honor_auto_start: bool) -> Game {
+        let mut game = Game::from_parts_with_profile(board, turn, RulesProfile::LegacyPlayok);
+        game.board_honor_auto_start = board_honor_auto_start;
+        game.counting = counting::fresh_counting_state(&game.board, board_honor_auto_start);
+        game.outcome = game.initial_outcome();
+        game
+    }
+
+    pub fn from_parts_with_profile(board: Board, turn: Color, rules_profile: RulesProfile) -> Game {
         let mut game = Game {
             board,
             turn,
             counting: None,
             outcome: Outcome::Ongoing,
             position_history: Vec::new(),
-            board_honor_auto_start,
+            repetition_history: Vec::new(),
+            rules_profile,
+            board_honor_auto_start: rules_profile == RulesProfile::LegacyPlayok,
             nnue_acc: None,
         };
-        game.counting = counting::fresh_counting_state(&game.board, board_honor_auto_start);
+        game.counting = match rules_profile {
+            RulesProfile::LegacyPlayok => {
+                counting::fresh_counting_state(&game.board, game.board_honor_auto_start)
+            }
+            RulesProfile::Federation2569 => {
+                counting::fresh_federation_counting_state(&game.board, game.turn)
+            }
+        };
         game.outcome = game.initial_outcome();
+        game.repetition_history.push(game.position_key());
         // Built once here, then only ever edited. Skipped entirely unless the
         // net is armed, so the classical eval carries no cost for it.
         if crate::nnue::net_armed() {
@@ -164,11 +186,13 @@ impl Game {
         };
 
         self.turn = mover.other();
+        self.repetition_history.push(self.position_key());
         self.outcome = self.adjudicate(mover);
         undo
     }
 
     pub fn undo_move(&mut self, undo: Undo) {
+        self.repetition_history.pop();
         let mut piece = self.board.squares[undo.mv.to as usize]
             .take()
             .expect("undo_move on empty square");
@@ -213,10 +237,52 @@ impl Game {
         self.turn = undo.turn;
     }
 
+    fn adjudicate(&mut self, mover: Color) -> Outcome {
+        match self.rules_profile {
+            RulesProfile::LegacyPlayok => self.adjudicate_legacy(mover),
+            RulesProfile::Federation2569 => self.adjudicate_federation(mover),
+        }
+    }
+
+    fn adjudicate_federation(&mut self, mover: Color) -> Outcome {
+        let to_move = mover.other();
+        let check = movegen::is_in_check(&self.board, to_move);
+        let has_legal = movegen::has_any_legal_move(&self.board, to_move);
+
+        // Federation 2569: mate first, then stalemate, bare kings, counting, repetition.
+        if check && !has_legal {
+            self.counting = None;
+            return Outcome::Checkmate { winner: mover };
+        }
+        if !check && !has_legal {
+            self.counting = None;
+            return Outcome::Stalemate;
+        }
+        if counting::has_bare_kings_only(&self.board) {
+            self.counting = None;
+            return Outcome::InsufficientMaterial;
+        }
+
+        match counting::next_federation_counting_state(self.counting.as_ref(), &self.board, mover) {
+            CountingStep::Draw => {
+                self.counting = None;
+                return Outcome::CountingDraw;
+            }
+            CountingStep::Continue(next) => self.counting = next,
+        }
+
+        let key = self.position_key();
+        if self.repetition_history.iter().filter(|k| **k == key).count() >= 3 {
+            self.counting = None;
+            return Outcome::RepetitionDraw;
+        }
+        Outcome::Ongoing
+    }
+
     /// Port of the adjudication tail of shared/engine.ts makeMove, in the same
     /// order. `mover` is the side that just moved; `new_state` fields like
     /// check/mate/stalemate refer to the side now to move.
-    fn adjudicate(&mut self, mover: Color) -> Outcome {
+    fn adjudicate_legacy(&mut self, mover: Color) -> Outcome {
         let to_move = mover.other();
         let check = movegen::is_in_check(&self.board, to_move);
         let has_legal = movegen::has_any_legal_move(&self.board, to_move);
@@ -287,9 +353,10 @@ impl Game {
 
     /// Manual Sak Kradan controls (game-level parity with shared/engine.ts).
     pub fn can_start_counting(&self) -> bool {
-        matches!(
-            &self.counting,
-            Some(c) if c.kind == CountingType::BoardHonor
+        self.rules_profile == RulesProfile::LegacyPlayok
+            && matches!(
+                &self.counting,
+                Some(c) if c.kind == CountingType::BoardHonor
                 && !self.outcome.is_over()
                 && !c.active
                 && self.turn == c.counting_color
@@ -297,9 +364,10 @@ impl Game {
     }
 
     pub fn can_stop_counting(&self) -> bool {
-        matches!(
-            &self.counting,
-            Some(c) if c.kind == CountingType::BoardHonor
+        self.rules_profile == RulesProfile::LegacyPlayok
+            && matches!(
+                &self.counting,
+                Some(c) if c.kind == CountingType::BoardHonor
                 && !self.outcome.is_over()
                 && c.active
                 && self.turn == c.counting_color
@@ -366,15 +434,33 @@ pub mod zobrist {
         table
     };
 
-    pub const SIDE: u64 = xorshift(xorshift(SEED));
+    pub const SIDE: u64 = {
+        let mut state = SEED;
+        let mut i = 0;
+        while i < 2 * 7 * 64 {
+            state = xorshift(state);
+            i += 1;
+        }
+        xorshift(state)
+    };
 
     #[inline]
-    pub fn mix_counting(kind: u8, counting_color: u8, count: u16, limit: u16, active: bool) -> u64 {
-        let packed: u64 = kind as u64
+    pub fn mix_counting(
+        kind: u8,
+        counting_color: u8,
+        count: u16,
+        limit: u16,
+        active: bool,
+        final_attack_pending: bool,
+        start_count: u16,
+    ) -> u64 {
+        let packed: u64 = (kind as u64)
             | (counting_color as u64) << 8
             | (count as u64) << 16
-            | (limit as u64) << 32
-            | (active as u64) << 48;
+            | ((limit as u64) & 0xFF) << 32
+            | (active as u64) << 40
+            | (final_attack_pending as u64) << 41
+            | (start_count as u64) << 42;
         // splitmix64
         let mut z = packed.wrapping_add(0x9E3779B97F4A7C15);
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
@@ -384,7 +470,8 @@ pub mod zobrist {
 }
 
 impl Game {
-    pub fn zobrist_key(&self) -> u64 {
+    /// Board placement plus side to move, excluding counting state.
+    pub fn position_key(&self) -> u64 {
         let mut h = 0u64;
         for (i, cell) in self.board.squares.iter().enumerate() {
             if let Some(p) = cell {
@@ -394,6 +481,11 @@ impl Game {
         if self.turn == Color::Black {
             h ^= zobrist::SIDE;
         }
+        h
+    }
+
+    pub fn zobrist_key(&self) -> u64 {
+        let mut h = self.position_key();
         if let Some(c) = &self.counting {
             h ^= zobrist::mix_counting(
                 match c.kind {
@@ -404,9 +496,11 @@ impl Game {
                     Color::White => 0,
                     Color::Black => 1,
                 },
-                c.current_count.min(63),
+                c.current_count,
                 c.limit,
                 c.active,
+                c.final_attack_pending,
+                c.start_count,
             );
         }
         h

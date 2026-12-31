@@ -175,7 +175,7 @@ pub fn evaluate(game: &Game, ply: u32) -> i32 {
                 -(CHECKMATE_SCORE - ply as i32)
             }
         }
-        Outcome::Stalemate | Outcome::CountingDraw | Outcome::InsufficientMaterial => 0,
+        Outcome::Stalemate | Outcome::CountingDraw | Outcome::RepetitionDraw | Outcome::InsufficientMaterial => 0,
         Outcome::Ongoing => {
             // Learned eval when armed (MAKURUK_EVAL=net / WasmEngine::init_nnue);
             // classical eval remains the default and the "Casual" rung fallback.

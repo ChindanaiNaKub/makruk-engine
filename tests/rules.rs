@@ -1,11 +1,16 @@
 //! Counting-rule spec tests, ported from shared/makrukRules.ts semantics.
 
-use makruk_engine::board::{uci_to_move, Color};
-use makruk_engine::counting::{self, CountingType};
+use makruk_engine::board::{uci_to_move, Board, Color};
+use makruk_engine::counting::{self, CountingState, CountingType, RulesProfile};
 use makruk_engine::game::{Game, Outcome};
 
 fn mov(game: &Game, uci: &str) -> makruk_engine::board::Move {
     uci_to_move(uci).unwrap_or_else(|| panic!("bad uci {uci} in {}", game.fen()))
+}
+
+fn legacy_from_fen(fen: &str) -> Game {
+    let (board, turn) = Board::parse_position(fen).unwrap();
+    Game::from_parts_with_profile(board, turn, RulesProfile::LegacyPlayok)
 }
 
 #[test]
@@ -103,7 +108,7 @@ fn pieces_honor_final_attack_mate_wins() {
     // Kh8, white Kg6 + Ra1, black to move. After 13 black moves the count
     // reaches 16 (start 3 + 13), arming the final attack; white must mate on
     // the very next move or the game is drawn.
-    let mut game = Game::from_fen("7k/8/6K1/8/8/8/8/R7 b").unwrap();
+    let mut game = legacy_from_fen("7k/8/6K1/8/8/8/8/R7 b");
     let c = game.counting.expect("pieces honor");
     assert_eq!(c.current_count, 3);
     assert_eq!(c.limit, 16);
@@ -132,7 +137,7 @@ fn pieces_honor_final_attack_mate_wins() {
 #[test]
 fn pieces_honor_final_attack_miss_draws() {
     // Same setup, but the final attack does not mate -> immediate draw.
-    let mut game = Game::from_fen("7k/8/6K1/8/8/8/8/R7 b").unwrap();
+    let mut game = legacy_from_fen("7k/8/6K1/8/8/8/8/R7 b");
     let black_dance = ["h8g8", "g8h8"];
     let white_dance = ["a1b1", "b1a1"];
     for i in 0..12 {
@@ -152,7 +157,7 @@ fn pieces_honor_final_attack_miss_draws() {
 #[test]
 fn pieces_honor_running_out_draws() {
     // Let the counting side push the count past the limit by surviving.
-    let mut game = Game::from_fen("7k/8/8/8/8/8/4K3/R7 w").unwrap();
+    let mut game = legacy_from_fen("7k/8/8/8/8/8/4K3/R7 w");
     // count starts at 3 (K+R vs K), limit 16. Choreograph a non-mating dance:
     // black king shuttles h-file, white king shuttles back rank far away.
     let mut dance = vec![
@@ -190,4 +195,49 @@ fn pieces_honor_running_out_draws() {
     // White king steps sideways: no mate -> counting-rule draw.
     game.do_move(mov(&game, "b1a1"));
     assert_eq!(game.outcome, Outcome::CountingDraw);
+}
+
+#[test]
+fn zobrist_distinguishes_full_counting_state() {
+    let mut game = Game::from_fen("7k/8/8/8/8/8/P7/R3K3 w").unwrap();
+    assert!(game.counting.is_none());
+
+    let base = CountingState {
+        active: true,
+        kind: CountingType::PiecesHonor,
+        counting_color: Color::Black,
+        stronger_color: Color::White,
+        current_count: 63,
+        start_count: 3,
+        limit: 64,
+        final_attack_pending: false,
+    };
+
+    game.set_counting(Some(base));
+    let key_63 = game.zobrist_key();
+
+    game.set_counting(Some(CountingState { current_count: 64, ..base }));
+    let key_64 = game.zobrist_key();
+
+    game.set_counting(Some(CountingState { current_count: 64, final_attack_pending: true, ..base }));
+    let key_pending = game.zobrist_key();
+
+    game.set_counting(Some(CountingState { start_count: 4, ..base }));
+    let key_start = game.zobrist_key();
+
+    assert_ne!(key_63, key_64);
+    assert_ne!(key_64, key_pending);
+    assert_ne!(key_63, key_start);
+}
+
+#[test]
+fn zobrist_side_key_is_not_a_piece_key() {
+    let side = makruk_engine::game::zobrist::SIDE;
+    for color in makruk_engine::game::zobrist::PIECES.iter() {
+        for kind in color.iter() {
+            for square in kind.iter() {
+                assert_ne!(side, *square);
+            }
+        }
+    }
 }
