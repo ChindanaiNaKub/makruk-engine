@@ -16,7 +16,19 @@ training/venv/bin/pip install torch numpy
 Copy `tools/data/bootstrap-d6.jsonl` (1.2 GB, depth-6 teacher labels, 10M rows)
 from the Linux machine, or clone the repo and copy just that file.
 
-## 2. Build the compact cache (once, ~1 GB, low RAM)
+## 2. Get the compact cache (once)
+
+Download the prebuilt cache from the GitHub release (69 MB download, 534 MB
+unpacked) and extract it into `tools/data/`:
+
+```sh
+mkdir -p tools/data
+curl -L -o /tmp/bootstrap-d6.cache.tar.gz \
+  https://github.com/ChindanaiNaKub/makruk-engine/releases/download/data-bootstrap-d6/bootstrap-d6.cache.tar.gz
+tar -xzf /tmp/bootstrap-d6.cache.tar.gz -C tools/data
+```
+
+To rebuild it from the 1.2 GB JSONL instead (same bytes):
 
 ```sh
 training/venv/bin/python -m training.prepare_data \
